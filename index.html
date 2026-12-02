@@ -43,9 +43,15 @@ const estado = t => { $('estado').textContent = t; };
 const ID_TX = 'telaaovivo-' + sala + '-tx';
 const ALVO = q.get('q') === '1080' ? { w: 1920, h: 1080, min: 4000, ini: 6000, max: 12000 } : { w: 1280, h: 720, min: 2500, ini: 4000, max: 8000 };
 // Banda de vídeo (kbps) escrita na negociação: sem isto o Chrome começa em ~300 kbps e encolhe a imagem.
-const comBanda = sdp => sdp.replace(/a=fmtp:(\d+) ([^
-]*)/g, (m, pt, resto) => /apt=/.test(resto) ? m :
-  `a=fmtp:${pt} ${resto};x-google-start-bitrate=${ALVO.ini};x-google-min-bitrate=${ALVO.min};x-google-max-bitrate=${ALVO.max}`);
+const comBanda = sdp => {
+  let video = false;
+  return sdp.split('\n').map(l => {
+    if (l.startsWith('m=')) video = l.startsWith('m=video');
+    const m = video && /^a=fmtp:(\d+) (\S.*?)\s*$/.exec(l);
+    if (!m || /apt=/.test(m[2])) return l;
+    return `a=fmtp:${m[1]} ${m[2]};x-google-start-bitrate=${ALVO.ini};x-google-min-bitrate=${ALVO.min};x-google-max-bitrate=${ALVO.max}` + (l.endsWith('\r') ? '\r' : '');
+  }).join('\n');
+};
 const CFG = { config: { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }, { urls: 'stun:stun.cloudflare.com:3478' }] } };
 
 if (!sala) { $('aviso').hidden = false; $('aviso').textContent = 'Link sem sala. Peça um link novo com /transmitir no Discord.'; }
