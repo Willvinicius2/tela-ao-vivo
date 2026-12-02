@@ -7,14 +7,15 @@
 <title>Tela ao vivo</title>
 <style>
   :root { color-scheme: dark; }
-  body { margin: 0; background: #111318; color: #e8e8ea; font: 16px/1.4 system-ui, sans-serif; display: flex; flex-direction: column; min-height: 100vh; }
-  header { padding: 12px 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  body { margin: 0; background: #111318; color: #e8e8ea; font: 16px/1.4 system-ui, sans-serif; display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden; }
+  html { overflow: hidden; }
+  header { flex: none; padding: 8px 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
   h1 { font-size: 18px; margin: 0; }
   #estado { color: #9aa0aa; font-size: 14px; }
   button { background: #5865f2; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 15px; cursor: pointer; }
   button.sec { background: #2b2d35; }
   button:disabled { opacity: .5; cursor: default; }
-  video { flex: 1; width: 100%; min-height: 0; background: #000; object-fit: contain; }
+  video { flex: 1 1 0; width: 100%; height: 0; min-height: 0; max-width: 100vw; background: #000; object-fit: contain; display: block; }
   #aviso { padding: 24px 16px; color: #9aa0aa; }
 </style>
 </head>
@@ -40,6 +41,11 @@ const teste = q.get('teste') === '1'; // transmite um desenho animado no lugar d
 const $ = id => document.getElementById(id);
 const estado = t => { $('estado').textContent = t; };
 const ID_TX = 'telaaovivo-' + sala + '-tx';
+const ALVO = q.get('q') === '1080' ? { w: 1920, h: 1080, min: 4000, ini: 6000, max: 12000 } : { w: 1280, h: 720, min: 2500, ini: 4000, max: 8000 };
+// Banda de vídeo (kbps) escrita na negociação: sem isto o Chrome começa em ~300 kbps e encolhe a imagem.
+const comBanda = sdp => sdp.replace(/a=fmtp:(\d+) ([^
+]*)/g, (m, pt, resto) => /apt=/.test(resto) ? m :
+  `a=fmtp:${pt} ${resto};x-google-start-bitrate=${ALVO.ini};x-google-min-bitrate=${ALVO.min};x-google-max-bitrate=${ALVO.max}`);
 const CFG = { config: { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }, { urls: 'stun:stun.cloudflare.com:3478' }] } };
 
 if (!sala) { $('aviso').hidden = false; $('aviso').textContent = 'Link sem sala. Peça um link novo com /transmitir no Discord.'; }
@@ -50,11 +56,24 @@ function transmitir() {
   $('iniciar').hidden = false;
   let stream = null; const espectadores = new Map(); // peerId -> chamada
   const peer = new Peer(ID_TX, CFG);
-  const contar = () => estado(stream ? `No ar. Assistindo agora: ${espectadores.size}` : 'Pronto. Clique em "Compartilhar minha tela".');
+  let envio = '';
+  const contar = () => estado(stream ? `No ar. Assistindo agora: ${espectadores.size}${envio}` : 'Pronto. Clique em "Compartilhar minha tela".');
+  setInterval(async () => {
+    const c = [...espectadores.values()].find(x => x?.peerConnection);
+    if (!stream || !c) { envio = ''; return; }
+    const cap = stream.getVideoTracks()[0].getSettings();
+    for (const r of (await c.peerConnection.getStats()).values()) {
+      if (r.type !== 'outbound-rtp' || r.kind !== 'video') continue;
+      const lim = { cpu: 'limitado pelo PC', bandwidth: 'limitado pela internet', none: 'sem limite', other: 'sem limite' }[r.qualityLimitationReason] || '';
+      window.ultimoEnvio = { capW: cap.width, capH: cap.height, w: r.frameWidth, h: r.frameHeight, fps: r.framesPerSecond, lim: r.qualityLimitationReason };
+      envio = ` · capturando ${cap.width}x${cap.height} · enviando ${r.frameWidth || '?'}x${r.frameHeight || '?'} a ${Math.round(r.framesPerSecond || 0)} FPS · ${lim}`;
+    }
+    contar();
+  }, 2000);
   const chamar = id => {
     if (!stream) return;
     espectadores.get(id)?.close();
-    const c = peer.call(id, stream);
+    const c = peer.call(id, stream, { sdpTransform: comBanda });
     espectadores.set(id, c);
     afinar(c);
     c.on('close', () => { if (espectadores.get(id) === c) espectadores.delete(id); contar(); });
@@ -69,9 +88,10 @@ function transmitir() {
   });
   async function comecar() {
     try {
-      // Pede até 1080p a 60 FPS; o navegador entrega o que a tela e o PC aguentarem (nunca pedimos menos de 720p30).
+      // Captura em 720p a 60 FPS (ou 1080p com ?q=1080). 720p pede menos da internet e do PC de quem transmite,
+      // então sobra banda pra manter a imagem inteira e lisa.
       stream = teste ? desenhoDeTeste() : await navigator.mediaDevices.getDisplayMedia({
-        video: { width: { ideal: 1920, max: 1920 }, height: { ideal: 1080, max: 1080 }, frameRate: { ideal: 60, max: 60 } }, audio: true });
+        video: { width: { ideal: ALVO.w, max: ALVO.w }, height: { ideal: ALVO.h, max: ALVO.h }, frameRate: { ideal: 60, max: 60 } }, audio: true });
     } catch (e) { estado('Não deu pra capturar a tela: ' + e.message); return; }
     const faixa = stream.getVideoTracks()[0];
     if ('contentHint' in faixa) faixa.contentHint = 'motion'; // movimento liso vale mais que texto nítido
@@ -90,16 +110,17 @@ function transmitir() {
   if (teste) peer.on('open', comecar);
 }
 
-// Sem isto o WebRTC começa com pouca banda e derruba o FPS: libera até 8 Mbps e manda segurar a taxa de quadros.
+// Libera a banda máxima e proíbe o navegador de encolher a imagem.
 async function afinar(chamada) {
   for (let i = 0; i < 20 && !chamada.peerConnection; i++) await new Promise(r => setTimeout(r, 100));
   const envio = chamada.peerConnection?.getSenders().find(s => s.track?.kind === 'video');
   if (!envio) return;
   const p = envio.getParameters();
   if (!p.encodings?.length) p.encodings = [{}];
-  p.encodings[0].maxBitrate = 8_000_000;
+  p.encodings[0].maxBitrate = ALVO.max * 1000;
+  p.encodings[0].scaleResolutionDownBy = 1;
   p.encodings[0].maxFramerate = 60;
-  p.degradationPreference = 'maintain-framerate';
+  p.degradationPreference = 'maintain-resolution'; // se faltar banda, cai o FPS, nunca o tamanho da imagem
   envio.setParameters(p).catch(() => {});
 }
 
@@ -137,7 +158,7 @@ function assistir() {
   peer.on('error', e => { if (e.type === 'peer-unavailable') estado('Ninguém está transmitindo ainda. Esperando...'); else estado('Erro de conexão: ' + e.type); });
   peer.on('disconnected', () => peer.reconnect());
   peer.on('call', call => {
-    call.answer();
+    call.answer(undefined, { sdpTransform: comBanda });
     call.on('stream', s => {
       $('video').srcObject = s; $('video').play().catch(() => {});
       $('som').hidden = s.getAudioTracks().length === 0;
