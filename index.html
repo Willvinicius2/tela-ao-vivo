@@ -53,6 +53,20 @@ const comBanda = sdp => {
   }).join('\n');
 };
 const CFG = { config: { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }, { urls: 'stun:stun.cloudflare.com:3478' }] } };
+// Servidor intermediário (TURN): vem no link, depois do #, com senha temporária criada pelo bot. Sem ele, só ligação direta,
+// que não fecha em rede muito fechada (CGNAT, NAT simétrico). &relay=1 força o intermediário (teste).
+let temRele = false;
+try {
+  const h = new URLSearchParams(location.hash.slice(1)).get('ice');
+  if (h) {
+    const extra = JSON.parse(atob(h.replace(/-/g, '+').replace(/_/g, '/')));
+    for (const s of [].concat(extra)) if (s && s.urls) { CFG.config.iceServers.push(s); if (s.credential) temRele = true; }
+  }
+} catch (e) { console.warn('ice do link inválido', e); }
+if (q.get('relay') === '1') CFG.config.iceTransportPolicy = 'relay';
+const SEM_ROTA = temRele
+  ? 'A ligação não fechou nem pelo servidor intermediário. Tentando de novo...'
+  : 'Achei a transmissão, mas a ligação direta entre os dois PCs não fechou (a rede de um dos lados bloqueia). Tentando de novo...';
 
 if (!sala) { $('aviso').hidden = false; $('aviso').textContent = 'Link sem sala. Peça um link novo com /transmitir no Discord.'; }
 else if (tx) transmitir(); else assistir();
@@ -62,8 +76,9 @@ function transmitir() {
   $('iniciar').hidden = false;
   let stream = null; const espectadores = new Map(); // peerId -> chamada
   const peer = new Peer(ID_TX, CFG);
-  let envio = '';
-  const contar = () => estado(stream ? `No ar. Assistindo agora: ${espectadores.size}${envio}` : 'Pronto. Clique em "Compartilhar minha tela".');
+  let envio = '', barrados = 0;
+  const contar = () => estado((stream ? `No ar. Assistindo agora: ${espectadores.size}${envio}` : 'Pronto. Clique em "Compartilhar minha tela".')
+    + (barrados && !espectadores.size ? ' · Alguém tentou entrar e a ligação não fechou' + (temRele ? '.' : ' (rede bloqueando a ligação direta).') : ''));
   setInterval(async () => {
     const c = [...espectadores.values()].find(x => x?.peerConnection);
     if (!stream || !c) { envio = ''; return; }
@@ -89,6 +104,7 @@ function transmitir() {
   peer.on('error', e => estado(e.type === 'unavailable-id' ? 'Já tem alguém transmitindo nesta sala. Peça outro link.' : 'Erro de conexão: ' + e.type));
   peer.on('disconnected', () => { estado('Reconectando...'); peer.reconnect(); });
   peer.on('connection', conn => { // espectador chegou
+    setTimeout(() => { if (!conn.open) { barrados++; contar(); } }, 10000);
     conn.on('open', () => { espectadores.set(conn.peer, null); chamar(conn.peer); contar(); });
     conn.on('close', () => { espectadores.get(conn.peer)?.close(); espectadores.delete(conn.peer); contar(); });
   });
@@ -150,18 +166,23 @@ function assistir() {
   $('titulo').textContent = 'Assistindo';
   $('cheia').hidden = false; $('cheia').onclick = () => $('video').requestFullscreen?.();
   $('som').onclick = () => { $('video').muted = false; $('video').play(); $('som').hidden = true; };
-  let peer, conn, tentativa = null;
+  let peer, conn, tentativa = null, ausente = false;
   const tentar = () => {
     clearTimeout(tentativa);
     if (conn?.open) return;
-    conn = peer.connect(ID_TX, { reliable: true });
-    conn.on('open', () => estado('Conectado. Esperando a tela...'));
-    conn.on('close', () => { estado('A transmissão parou. Esperando voltar...'); $('video').srcObject = null; tentativa = setTimeout(tentar, 3000); });
-    tentativa = setTimeout(tentar, 5000); // se ninguém estiver transmitindo ainda, tenta de novo
+    if (conn) { // a tentativa anterior não abriu: diz o motivo e larga ela antes de tentar outra
+      if (!ausente) estado(SEM_ROTA);
+      const velha = conn; conn = null; try { velha.close(); } catch (e) {}
+    }
+    ausente = false;
+    const c = conn = peer.connect(ID_TX, { reliable: true });
+    c.on('open', () => estado('Conectado. Esperando a tela...'));
+    c.on('close', () => { if (conn !== c) return; estado('A transmissão parou. Esperando voltar...'); $('video').srcObject = null; conn = null; tentativa = setTimeout(tentar, 3000); });
+    tentativa = setTimeout(tentar, 12000); // dá tempo de a ligação fechar (rede difícil demora) antes de tentar de novo
   };
   peer = new Peer(CFG);
   peer.on('open', () => { estado('Procurando a transmissão...'); tentar(); });
-  peer.on('error', e => { if (e.type === 'peer-unavailable') estado('Ninguém está transmitindo ainda. Esperando...'); else estado('Erro de conexão: ' + e.type); });
+  peer.on('error', e => { if (e.type === 'peer-unavailable') { ausente = true; estado('Ninguém está transmitindo ainda. Esperando...'); } else estado('Erro de conexão: ' + e.type); });
   peer.on('disconnected', () => peer.reconnect());
   peer.on('call', call => {
     call.answer(undefined, { sdpTransform: comBanda });
